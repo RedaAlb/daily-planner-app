@@ -4,7 +4,7 @@ import { DragDropContext, Droppable, Draggable } from "react-beautiful-dnd";
 import { useNavigate } from "react-router-dom";
 
 import "./tasks-view.css";
-import { updateDateTasks, updateTask, getDbDateKey, normalizeFirebaseArray, subscribeToAllTasks, ensureDateKeyExists, compactDateTasks, subscribeToGroups, moveDailyTaskToGlobal } from "../../utils/Firebase";
+import { updateDateTasks, updateTask, getDbDateKey, normalizeFirebaseArray, subscribeToAllTasks, ensureDateKeyExists, compactDateTasks, subscribeToGroups, moveDailyTaskToGlobal, moveTasksBetweenDates } from "../../utils/Firebase";
 import { NUM_TASK_ITEMS, DEFAULT_HORI_GAP, MAIN_COLOUR } from "../../utils/constants";
 
 
@@ -176,6 +176,8 @@ function TasksView() {
   }, []);
 
   const handleMoveToDate = useCallback((task, index, targetDate, sourceDate) => {
+    if (!targetDate || isNaN(targetDate.getTime()) || !sourceDate || isNaN(sourceDate.getTime())) return;
+
     const sourceDateKey = getDbDateKey(sourceDate);
     const targetDateKey = getDbDateKey(targetDate);
 
@@ -184,24 +186,27 @@ function TasksView() {
     const { originalIndex: _ignored, ...cleanTask } = task;
     const prev = dateGroupsRef.current;
 
-    const sourceTasks = prev[sourceDateKey] ? [...prev[sourceDateKey]] : [];
+    const sourceTasks = prev[sourceDateKey] ? [...normalizeFirebaseArray(prev[sourceDateKey])] : [];
     sourceTasks[index] = { checkIndex: 0, checked: false, text: "" };
 
     const destTasks = prev[targetDateKey]
-      ? [...prev[targetDateKey]]
+      ? [...normalizeFirebaseArray(prev[targetDateKey])]
       : Array.from({ length: NUM_TASK_ITEMS }, () => ({ checkIndex: 0, checked: false, text: "" }));
 
-    const emptyIndex = destTasks.findIndex(t => !t || !t.text || t.text === "");
+    const emptyIndex = destTasks.findIndex(t => !t || !t.text || typeof t.text !== "string" || t.text.trim() === "");
     if (emptyIndex !== -1) {
       destTasks[emptyIndex] = cleanTask;
     } else {
       destTasks.push(cleanTask);
     }
 
+    const compactedSource = typeof compactDateTasks === "function" ? compactDateTasks(sourceTasks) : sourceTasks;
+    const compactedDest = typeof compactDateTasks === "function" ? compactDateTasks(destTasks) : destTasks;
+
     const newGroups = {
       ...prev,
-      [sourceDateKey]: sourceTasks,
-      [targetDateKey]: destTasks
+      [sourceDateKey]: compactedSource,
+      [targetDateKey]: compactedDest
     };
 
     dateGroupsRef.current = newGroups;
@@ -212,9 +217,13 @@ function TasksView() {
       setSortedDateKeys(newKeys);
     }
 
-    updateDateTasks(sourceDateKey, sourceTasks);
-    updateDateTasks(targetDateKey, destTasks);
-    ensureDateKeyExists(targetDateKey);
+    if (typeof moveTasksBetweenDates === "function") {
+      moveTasksBetweenDates(sourceDateKey, compactedSource, targetDateKey, compactedDest);
+    } else {
+      updateDateTasks(targetDateKey, compactedDest);
+      ensureDateKeyExists(targetDateKey);
+      updateDateTasks(sourceDateKey, compactedSource);
+    }
   }, []);
 
   const handleAssignGroup = useCallback(async (task, index, groupId, sourceDate) => {
@@ -348,9 +357,13 @@ function TasksView() {
       dateGroupsRef.current = nextGroups;
       setDateGroups(nextGroups);
 
-      updateDateTasks(sourceDateKey, compactedSource);
-      updateDateTasks(destDateKey, compactedDest);
-      ensureDateKeyExists(destDateKey);
+      if (typeof moveTasksBetweenDates === "function") {
+        moveTasksBetweenDates(sourceDateKey, compactedSource, destDateKey, compactedDest);
+      } else {
+        updateDateTasks(destDateKey, compactedDest);
+        ensureDateKeyExists(destDateKey);
+        updateDateTasks(sourceDateKey, compactedSource);
+      }
     }
   }, []);
 

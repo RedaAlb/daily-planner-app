@@ -191,9 +191,14 @@ export const subscribeToAllTasks = (callback) => {
     const allData = {};
     if (snapshot.exists()) {
       const dbData = snapshot.val() || {};
-      const dateKeys = dbData[DATE_KEYS_PATH] ? Object.keys(dbData[DATE_KEYS_PATH]) : [];
+      const dateKeySet = new Set(parseDateKeys(dbData[DATE_KEYS_PATH]));
+      Object.keys(dbData).forEach(key => {
+        if (/^\d{1,2}-\d{1,2}-\d{4}$/.test(key)) {
+          dateKeySet.add(key);
+        }
+      });
 
-      dateKeys.forEach(dateKey => {
+      dateKeySet.forEach(dateKey => {
         if (dbData[dateKey] && dbData[dateKey][TASKS_PATH]) {
           const rawTasks = dbData[dateKey][TASKS_PATH];
           allData[dateKey] = normalizeFirebaseArray(rawTasks);
@@ -259,6 +264,27 @@ export const updateDateTasks = (dateKey, tasks) => {
   const sanitizedTasks = compactDateTasks(tasks);
 
   return db.set(db.ref(appDb, `${dateKey}/${TASKS_PATH}/`), sanitizedTasks)
+    .then(() => true)
+    .catch((err) => {
+      console.warn("Firebase write restricted (demo mode or offline):", err?.message || err);
+      return false;
+    });
+};
+
+// Atomically updates both source and target dates' task arrays plus dateKeys in a single Firebase
+// write so tasks never briefly vanish, duplicate, or get lost during rapid cross-date moves.
+export const moveTasksBetweenDates = (sourceDateKey, sourceTasks, targetDateKey, destTasks) => {
+  if (!sourceDateKey || !targetDateKey || sourceDateKey === targetDateKey) {
+    return Promise.resolve(false);
+  }
+
+  const updates = {
+    [`${sourceDateKey}/${TASKS_PATH}`]: compactDateTasks(sourceTasks),
+    [`${targetDateKey}/${TASKS_PATH}`]: compactDateTasks(destTasks),
+    [`${DATE_KEYS_PATH}/${targetDateKey}`]: true
+  };
+
+  return db.update(db.ref(appDb), updates)
     .then(() => true)
     .catch((err) => {
       console.warn("Firebase write restricted (demo mode or offline):", err?.message || err);
