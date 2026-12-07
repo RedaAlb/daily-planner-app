@@ -2,12 +2,21 @@ import React from 'react';
 import { render, screen, act, fireEvent, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import TasksView from './TasksView';
-import { updateDateTasks, updateTask, subscribeToAllTasks, moveDailyTaskToGlobal } from '../../utils/Firebase';
+import { updateDateTasks, updateTask, subscribeToAllTasks, moveDailyTaskToGlobal, moveTasksBetweenDates } from '../../utils/Firebase';
 import { BrowserRouter } from 'react-router-dom';
 
 vi.mock('../../utils/Firebase', () => ({
   updateDateTasks: vi.fn(),
   updateTask: vi.fn(),
+  moveTasksBetweenDates: vi.fn().mockResolvedValue(true),
+  compactDateTasks: vi.fn((tasks) => {
+    const nonEmpty = (tasks || []).filter(t => t && t.text && typeof t.text === 'string' && t.text.trim() !== '');
+    const compacted = [...nonEmpty];
+    while (compacted.length < 12) {
+      compacted.push({ checkIndex: 0, checked: false, text: '' });
+    }
+    return compacted;
+  }),
   subscribeToAllTasks: vi.fn(),
   subscribeToGroups: vi.fn((cb) => {
     cb({});
@@ -55,30 +64,36 @@ vi.mock('react-beautiful-dnd', () => ({
 // Mock DailyTaskItem
 vi.mock('../dailyplanner_view/DailyTaskItem', () => ({
   __esModule: true,
-  default: ({ task, onMoveToDate, onTaskUpdate, onAssignGroup, onRemoveDate, date }) => (
+  default: ({ task, index, onMoveToDate, onTaskUpdate, onAssignGroup, onRemoveDate, date }) => (
     <div data-testid={`task-${task.text}`}>
       <span>{task.text}</span>
       <button 
         data-testid={`update-btn-${task.text}`} 
-        onClick={() => onTaskUpdate(0, { ...task, text: task.text + " updated" })}
+        onClick={() => onTaskUpdate(index, { ...task, text: task.text + " updated" })}
       >
         Update
       </button>
       <button 
         data-testid={`move-btn-${task.text}`} 
-        onClick={() => onMoveToDate(task, 0, new Date('2026-06-25'), date)}
+        onClick={() => onMoveToDate(task, index, new Date('2026-06-25'), date)}
       >
         Move
       </button>
+      <button
+        data-testid={`move-today-btn-${task.text}`}
+        onClick={() => onMoveToDate(task, index, new Date(), date)}
+      >
+        Move to today
+      </button>
       <button 
         data-testid={`assign-btn-${task.text}`} 
-        onClick={() => onAssignGroup(task, 0, 'group-123', date)}
+        onClick={() => onAssignGroup(task, index, 'group-123', date)}
       >
         Assign
       </button>
       <button 
         data-testid={`remove-date-btn-${task.text}`} 
-        onClick={() => onRemoveDate(task, 0, date)}
+        onClick={() => onRemoveDate(task, index, date)}
       >
         Remove date
       </button>
@@ -167,7 +182,7 @@ describe('TasksView', () => {
     // Edited text is reflected locally
     expect(screen.getByTestId('task-Incomplete Task updated')).toBeInTheDocument();
   });
-  it('calls updateDateTasks correctly when a task is moved to another date', async () => {
+  it('atomically moves a task to another date while preserving completed/migrated tasks and stripping originalIndex', async () => {
     vi.useFakeTimers();
     await act(async () => {
       customRender(<TasksView />);
@@ -183,20 +198,63 @@ describe('TasksView', () => {
       vi.runAllTimers();
     });
 
-    // It should update the source date (22-6-2026) to clear the task
-    expect(updateDateTasks).toHaveBeenCalledWith("22-6-2026", expect.arrayContaining([
-      expect.objectContaining({ text: "", checkIndex: 0 }),
+    expect(moveTasksBetweenDates).toHaveBeenCalledTimes(1);
+    const [sourceKey, sourceTasks, targetKey, targetTasks] = moveTasksBetweenDates.mock.calls[0];
+    expect(sourceKey).toBe("22-6-2026");
+    expect(sourceTasks).toEqual(expect.arrayContaining([
       { text: "Completed Task", checkIndex: 1 },
-      { text: "Migrated Task", checkIndex: 2 },
-      { text: "", checkIndex: 0 }
+      { text: "Migrated Task", checkIndex: 2 }
     ]));
-    
-    // It should update the target date (25-6-2026) to include the task without temporary originalIndex
-    const targetCall = updateDateTasks.mock.calls.find(call => call[0] === "25-6-2026");
-    expect(targetCall).toBeTruthy();
-    expect(targetCall[1][0]).toEqual(expect.objectContaining({ text: "Incomplete Task", checkIndex: 0 }));
-    expect(targetCall[1][0]).not.toHaveProperty('originalIndex');
+    expect(sourceTasks.some(t => t.text === "Incomplete Task")).toBe(false);
+
+    expect(targetKey).toBe("25-6-2026");
+    expect(targetTasks[0]).toEqual(expect.objectContaining({ text: "Incomplete Task", checkIndex: 0 }));
+    expect(targetTasks[0]).not.toHaveProperty('originalIndex');
     vi.useRealTimers();
+  });
+
+  it('moves multiple overdue tasks consecutively to today without losing tasks or shifting indices', async () => {
+    const today = new Date();
+    const todayKey = `${today.getDate()}-${today.getMonth() + 1}-${today.getFullYear()}`;
+    const yesterday = new Date(today);
+    yesterday.setDate(today.getDate() - 1);
+    const yesterdayKey = `${yesterday.getDate()}-${yesterday.getMonth() + 1}-${yesterday.getFullYear()}`;
+
+    subscribeToAllTasks.mockImplementation((callback) => {
+      callback({
+        [yesterdayKey]: [
+          { text: "First Overdue", checkIndex: 0, groupId: "g1" },
+          { text: "Second Overdue", checkIndex: 0 }
+        ],
+        [todayKey]: [
+          { text: "Already Today", checkIndex: 0 }
+        ]
+      });
+      return () => {};
+    });
+
+    await act(async () => {
+      customRender(<TasksView />);
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('move-today-btn-First Overdue'));
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('move-today-btn-Second Overdue'));
+    });
+
+    expect(moveTasksBetweenDates).toHaveBeenCalledTimes(2);
+    const [secondSourceKey, secondSourceTasks, secondTargetKey, secondTargetTasks] = moveTasksBetweenDates.mock.calls[1];
+    expect(secondSourceKey).toBe(yesterdayKey);
+    expect(secondSourceTasks.every(t => t.text === "")).toBe(true);
+    expect(secondTargetKey).toBe(todayKey);
+    expect(secondTargetTasks.slice(0, 3)).toEqual([
+      expect.objectContaining({ text: "Already Today", checkIndex: 0 }),
+      expect.objectContaining({ text: "First Overdue", checkIndex: 0, groupId: "g1" }),
+      expect.objectContaining({ text: "Second Overdue", checkIndex: 0 })
+    ]);
   });
 
   it('calls updateDateTasks when assigning to a group, updating in-place', async () => {

@@ -10,7 +10,8 @@ import {
   updateTask,
   parseDateKeys,
   initDate,
-  deleteDb
+  deleteDb,
+  moveTasksBetweenDates
 } from './Firebase';
 
 vi.mock('firebase/app', () => ({
@@ -273,5 +274,34 @@ describe('Firebase integration helpers', () => {
 
     db.set.mockRejectedValueOnce(new Error('Permission denied'));
     expect(await deleteDb()).toBe(false);
+  });
+
+  it('moveTasksBetweenDates atomically updates source tasks, target tasks, and dateKeys', async () => {
+    db.update.mockResolvedValueOnce();
+
+    const result = await moveTasksBetweenDates(
+      '5-8-2026',
+      [{ text: '', checkIndex: 0 }, { text: 'Remain', checkIndex: 0 }],
+      '6-8-2026',
+      [{ text: 'Existing', checkIndex: 0 }, { text: 'Moved', checkIndex: 0, groupId: 'g1' }]
+    );
+
+    expect(result).toBe(true);
+    expect(db.update).toHaveBeenCalledTimes(1);
+    const updates = db.update.mock.calls[0][1];
+    expect(updates['dateKeys/6-8-2026']).toBe(true);
+    expect(updates['5-8-2026/tasks'][0]).toEqual(expect.objectContaining({ text: 'Remain', checkIndex: 0, checked: false }));
+    expect(updates['5-8-2026/tasks']).toHaveLength(12);
+    expect(updates['6-8-2026/tasks'][0]).toEqual(expect.objectContaining({ text: 'Existing', checkIndex: 0, checked: false }));
+    expect(updates['6-8-2026/tasks'][1]).toEqual(expect.objectContaining({ text: 'Moved', checkIndex: 0, checked: false, groupId: 'g1' }));
+    expect(updates['6-8-2026/tasks']).toHaveLength(12);
+  });
+
+  it('moveTasksBetweenDates returns false for same-date or failed writes', async () => {
+    expect(await moveTasksBetweenDates('5-8-2026', [], '5-8-2026', [])).toBe(false);
+    expect(db.update).not.toHaveBeenCalled();
+
+    db.update.mockRejectedValueOnce(new Error('Permission denied'));
+    expect(await moveTasksBetweenDates('5-8-2026', [], '6-8-2026', [])).toBe(false);
   });
 });

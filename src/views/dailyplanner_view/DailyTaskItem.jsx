@@ -5,7 +5,8 @@ import CheckBoxOutlineBlankIcon from '@mui/icons-material/CheckBoxOutlineBlank';
 import CheckBoxIcon from '@mui/icons-material/CheckBox';
 import EastIcon from '@mui/icons-material/East';
 import DragHandleIcon from '@mui/icons-material/DragHandle';
-import CalendarTodayIcon from '@mui/icons-material/CalendarToday';
+import TodayIcon from '@mui/icons-material/Today';
+import DateRangeIcon from '@mui/icons-material/DateRange';
 import MoreVertIcon from '@mui/icons-material/MoreVert';
 import FolderIcon from '@mui/icons-material/Folder';
 import EventBusyIcon from '@mui/icons-material/EventBusy';
@@ -13,12 +14,13 @@ import EventBusyIcon from '@mui/icons-material/EventBusy';
 import { AdapterDateFns } from '@mui/x-date-pickers/AdapterDateFns';
 import { LocalizationProvider } from '@mui/x-date-pickers/LocalizationProvider';
 import { MobileDatePicker } from '@mui/x-date-pickers/MobileDatePicker';
+import { isToday } from "date-fns";
 import gbLocale from "date-fns/locale/en-GB";
 
 import dailyplannerContext from "./context/dailyplanner-context";
 import useDebounce from "../../hooks/useDebounce";
 
-import { initDate, updateTask, getDbDateKey, loadDate, updateDateTasks, ensureDateKeyExists, compactDateTasks } from "../../utils/Firebase";
+import { initDate, updateTask, getDbDateKey, loadDate, updateDateTasks, ensureDateKeyExists, compactDateTasks, moveTasksBetweenDates } from "../../utils/Firebase";
 import { MAIN_COLOUR, MAIN_LINE_HEIGHT, SECONDARY_FONT_SIZE, TASK_ITEM_MIN_HEIGHT, NUM_TASK_ITEMS, TASKS_PATH } from "../../utils/constants";
 import { SET_TASKS } from "./context/dailyplanner-actions";
 
@@ -43,9 +45,11 @@ function DailyTaskItem(props) {
   const [isFocused, setIsFocused] = useState(false);
   const [anchorEl, setAnchorEl] = useState(null);
   const isDirtyRef = useRef(false);
+  const isMovingRef = useRef(false);
 
   const menuOpen = Boolean(anchorEl);
   const itemDate = props.date || state?.currentDate;
+  const isDateToday = Boolean(itemDate && !isNaN(itemDate.getTime()) && isToday(itemDate));
 
   const handleMenuClick = (e) => {
     e.stopPropagation();
@@ -133,7 +137,18 @@ function DailyTaskItem(props) {
   }, [itemDateKey, debouncedUpdateTask, debouncedUpdateTaskText]);
 
   const handleMoveToDate = async (targetDate) => {
-    if (!targetDate) return;
+    if (!targetDate || isNaN(targetDate.getTime()) || !itemDate || isNaN(itemDate.getTime())) return;
+
+    const targetDateKey = getDbDateKey(targetDate);
+    const currentDateKey = getDbDateKey(itemDate);
+
+    if (targetDateKey === currentDateKey) return;
+
+    // Cancel any pending debounced writes so a trailing timer or unmount flush cannot
+    // overwrite the cleared/shifted source slot after the task has moved.
+    debouncedUpdateTask.cancel();
+    debouncedUpdateTaskText.cancel();
+    isDirtyRef.current = false;
 
     setIsFocused(false);
     if (document.activeElement && typeof document.activeElement.blur === "function") {
@@ -145,44 +160,55 @@ function DailyTaskItem(props) {
       return;
     }
 
-    const targetDateKey = getDbDateKey(targetDate);
-    const currentDateKey = getDbDateKey(itemDate);
+    if (isMovingRef.current) return;
+    isMovingRef.current = true;
 
-    if (targetDateKey === currentDateKey) return;
+    try {
+      const targetDateData = await loadDate(targetDate);
+      const targetTasks = targetDateData && targetDateData[TASKS_PATH]
+        ? [...targetDateData[TASKS_PATH]]
+        : Array.from({ length: NUM_TASK_ITEMS }, () => ({ checkIndex: 0, checked: false, text: "" }));
 
-    const targetDateData = await loadDate(targetDate);
-    const targetTasks = targetDateData[TASKS_PATH]
-      ? [...targetDateData[TASKS_PATH]]
-      : Array.from({ length: NUM_TASK_ITEMS }, () => ({ checkIndex: 0, checked: false, text: "" }));
+      const { originalIndex: _ignored, ...cleanTask } = task;
+      const emptyIndex = targetTasks.findIndex(t => !t || !t.text || typeof t.text !== "string" || t.text.trim() === "");
+      if (emptyIndex !== -1) {
+        targetTasks[emptyIndex] = cleanTask;
+      } else {
+        targetTasks.push(cleanTask);
+      }
 
-    let emptyIndex = targetTasks.findIndex(t => !t || !t.text || t.text === "");
-    if (emptyIndex !== -1) {
-      targetTasks[emptyIndex] = task;
-    } else {
-      targetTasks.push(task);
+      const currentTasks = state?.tasks ? [...state.tasks] : [];
+      currentTasks[props.index] = { checkIndex: 0, checked: false, text: "" };
+      const compactedCurrent = compactDateTasks(currentTasks);
+
+      if (typeof moveTasksBetweenDates === "function") {
+        const saved = await moveTasksBetweenDates(currentDateKey, compactedCurrent, targetDateKey, targetTasks);
+        if (saved === false) return;
+      } else {
+        // Fallback when moveTasksBetweenDates is unavailable: write target first before clearing source
+        const targetSaved = await updateDateTasks(targetDateKey, targetTasks);
+        if (targetSaved === false) return;
+        await ensureDateKeyExists(targetDateKey);
+        await updateDateTasks(currentDateKey, compactedCurrent);
+      }
+
+      if (dispatch) {
+        dispatch({ type: SET_TASKS, payload: compactedCurrent });
+      }
+    } finally {
+      isMovingRef.current = false;
     }
+  };
 
-    // Write to the target date first before clearing the source slot
-    const targetSaved = await updateDateTasks(targetDateKey, targetTasks);
-    if (targetSaved === false) return;
-    await ensureDateKeyExists(targetDateKey);
-
-    const currentTasks = state?.tasks ? [...state.tasks] : [];
-    currentTasks[props.index] = { checkIndex: 0, checked: false, text: "" };
-
-    const compactedCurrent = compactDateTasks(currentTasks);
-    await updateDateTasks(currentDateKey, compactedCurrent);
-    if (dispatch) {
-      dispatch({ type: SET_TASKS, payload: compactedCurrent });
-    }
+  const handleMoveToToday = () => {
+    handleMenuClose();
+    if (!itemDate || isNaN(itemDate.getTime()) || isToday(itemDate)) return;
+    handleMoveToDate(new Date());
   };
 
   const handleMoveNextDay = () => {
     handleMenuClose();
-    setIsFocused(false);
-    if (document.activeElement && typeof document.activeElement.blur === "function") {
-      document.activeElement.blur();
-    }
+    if (!itemDate || isNaN(itemDate.getTime())) return;
     const nextDay = new Date(itemDate);
     nextDay.setDate(nextDay.getDate() + 1);
     handleMoveToDate(nextDay);
@@ -341,8 +367,12 @@ function DailyTaskItem(props) {
         anchorOrigin={{ vertical: 'bottom', horizontal: 'right' }}
         transformOrigin={{ vertical: 'top', horizontal: 'right' }}
       >
+        <MenuItem onClick={handleMoveToToday} disabled={isDateToday}>
+          <ListItemIcon><TodayIcon fontSize="small" /></ListItemIcon>
+          <ListItemText>Move to today</ListItemText>
+        </MenuItem>
         <MenuItem onClick={handleOpenDatePicker}>
-          <ListItemIcon><CalendarTodayIcon fontSize="small" /></ListItemIcon>
+          <ListItemIcon><DateRangeIcon fontSize="small" /></ListItemIcon>
           <ListItemText>Move to date...</ListItemText>
         </MenuItem>
         <MenuItem onClick={handleMoveNextDay}>

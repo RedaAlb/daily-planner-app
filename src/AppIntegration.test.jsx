@@ -83,6 +83,15 @@ vi.mock('./utils/Firebase', () => ({
   updateTask: vi.fn().mockResolvedValue(),
   initDate: vi.fn().mockResolvedValue(),
   updateDateTasks: vi.fn().mockResolvedValue(),
+  moveTasksBetweenDates: vi.fn().mockResolvedValue(true),
+  compactDateTasks: vi.fn((tasks) => {
+    const nonEmpty = (tasks || []).filter(t => t && t.text && typeof t.text === 'string' && t.text.trim() !== '');
+    const compacted = [...nonEmpty];
+    while (compacted.length < 12) {
+      compacted.push({ checkIndex: 0, checked: false, text: '' });
+    }
+    return compacted;
+  }),
   ensureDateKeyExists: vi.fn().mockResolvedValue(),
   moveDailyTaskToGlobal: vi.fn().mockResolvedValue(),
   moveGlobalTaskToDailyPlanner: vi.fn().mockResolvedValue(),
@@ -165,7 +174,21 @@ describe('Key Application End-to-End User Journeys', () => {
     expect(Firebase.updateTask).toHaveBeenCalled();
   });
 
-  it('Flow 2: Tasks View lists pending tasks for today and handles moving to another date', async () => {
+  it('Flow 2: Tasks View lists pending tasks and moves a past task to today via context menu', async () => {
+    const today = new Date();
+    const todayKey = `${today.getDate()}-${today.getMonth() + 1}-${today.getFullYear()}`;
+    const yesterday = new Date(today);
+    yesterday.setDate(today.getDate() - 1);
+    const yesterdayKey = `${yesterday.getDate()}-${yesterday.getMonth() + 1}-${yesterday.getFullYear()}`;
+
+    Firebase.subscribeToAllTasks.mockImplementationOnce((callback) => {
+      callback({
+        [yesterdayKey]: [{ checkIndex: 0, text: 'Overdue Task', checked: false }],
+        [todayKey]: [{ checkIndex: 0, text: 'Already Today Task', checked: false }]
+      });
+      return () => {};
+    });
+
     await act(async () => {
       render(
         <dailyplannerContext.Provider value={mockContextValue}>
@@ -178,8 +201,32 @@ describe('Key Application End-to-End User Journeys', () => {
       );
     });
 
-    // Should display today task
-    expect(screen.getByText('Plan Today Task')).toBeInTheDocument();
+    expect(screen.getByDisplayValue('Overdue Task')).toBeInTheDocument();
+    expect(screen.getByDisplayValue('Already Today Task')).toBeInTheDocument();
+
+    const moreButtons = screen.getAllByTitle('More actions');
+    // First task is from yesterday (oldest first): Move to today should be enabled and first
+    fireEvent.click(moreButtons[0]);
+    const moveToTodayItem = screen.getByRole('menuitem', { name: 'Move to today' });
+    expect(moveToTodayItem).not.toHaveAttribute('aria-disabled', 'true');
+
+    await act(async () => {
+      fireEvent.click(moveToTodayItem);
+    });
+
+    expect(Firebase.moveTasksBetweenDates).toHaveBeenCalledTimes(1);
+    const [sourceKey, , targetKey, destTasks] = Firebase.moveTasksBetweenDates.mock.calls[0];
+    expect(sourceKey).toBe(yesterdayKey);
+    expect(targetKey).toBe(todayKey);
+    expect(destTasks.slice(0, 2)).toEqual([
+      expect.objectContaining({ text: 'Already Today Task' }),
+      expect.objectContaining({ text: 'Overdue Task' })
+    ]);
+
+    // Now both tasks are on today: Move to today should be disabled on the moved task
+    const updatedMoreButtons = screen.getAllByTitle('More actions');
+    fireEvent.click(updatedMoreButtons[1]);
+    expect(screen.getByRole('menuitem', { name: 'Move to today' })).toHaveAttribute('aria-disabled', 'true');
   });
 
   it('Flow 3: Global Tasks View displays grouped task with interactive date chip that navigates to Daily Planner date', async () => {
